@@ -49,12 +49,12 @@ def seed_initial_data():
     if not User.query.filter_by(role="admin").first():
         admin = User(
             full_name="مدير المنصة",
-            username="admin",
+            username="Future Center01",
             phone="01000000000",
             email="admin@future-center.edu",
             role="admin",
         )
-        admin.set_password("Admin@1234")
+        admin.set_password("future2455center$$@##&@@")
         db.session.add(admin)
 
     if not User.query.filter_by(role="teacher").first():
