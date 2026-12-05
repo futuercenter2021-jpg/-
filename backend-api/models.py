@@ -18,6 +18,10 @@ class User(db.Model):
     phone = db.Column(db.String(30), unique=True, nullable=True, index=True)
     email = db.Column(db.String(150), unique=True, nullable=True)
     password_hash = db.Column(db.String(255), nullable=False)
+    # HMAC-SHA256 of the raw password (server secret), used only to enforce
+    # the "no duplicate passwords between accounts" rule without storing a
+    # second reversible copy. NULL for accounts created before this column.
+    password_fingerprint = db.Column(db.String(64), unique=True, nullable=True, index=True)
     role = db.Column(db.String(20), nullable=False, default="student", index=True)  # admin | teacher | student
 
     # Student-specific fields
