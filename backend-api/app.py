@@ -1,15 +1,47 @@
 import os
 import re
+import hmac
+import hashlib
+import secrets
 import uuid
 import mimetypes
 from datetime import datetime, timezone
-from flask import Flask, request, jsonify, g, send_from_directory, Response, send_file
+from flask import Flask, request, jsonify, g, send_file, current_app
 from flask_cors import CORS
+from sqlalchemy import func
+from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
-from config import Config
+from config import Config, SECRETS_DIR
 from models import db, User, Course, Lesson, PurchaseRequest, Enrollment
-from auth import create_access_token, token_required, admin_required, student_required
+from auth import (
+    create_access_token,
+    token_required,
+    admin_required,
+    student_required,
+    rate_limited,
+    auth_identifier_key,
+    register_identity_key,
+    check_login_credentials,
+)
+
+
+EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.[A-Za-z]{2,}$"
+)
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,80}$")
+HWID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+# One component of a person's name: Arabic or Latin letters only, 2+ letters.
+NAME_PART_RE = re.compile(r"^[\u0600-\u06FF\u0750-\u077FA-Za-z]{2,}$")
+# Egyptian mobile numbers: 01[0125]xxxxxxxx, +201..., 00201..., 201...
+EG_MOBILE_RE = re.compile(r"^(?:(?:\+|00)?20|0)?(1[0125]\d{8})$")
+# Generic, deliberately vague message for any device-trust failure.
+DEVICE_GENERIC_ERROR = "حدث خطأ"
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
 
 
 def create_app():
@@ -17,7 +49,7 @@ def create_app():
     app.config.from_object(Config)
     Config.init_dirs()
 
-    CORS(app, resources={r"/api/*": {"origins": "*"}})
+    CORS(app, resources={r"/api/*": {"origins": Config.CORS_ORIGINS}})
     db.init_app(app)
 
     with app.app_context():
@@ -25,24 +57,220 @@ def create_app():
         _ensure_sqlite_columns()
         seed_initial_data()
 
+    register_error_handlers(app)
+    register_security_headers(app)
     register_routes(app)
     return app
 
 
+def register_security_headers(app: Flask):
+    @app.after_request
+    def _add_security_headers(resp):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        if request.path.startswith("/api/"):
+            resp.headers.setdefault("Cache-Control", "no-store")
+        return resp
+
+
+def register_error_handlers(app: Flask):
+    @app.errorhandler(413)
+    def _payload_too_large(_err):
+        return jsonify({"error": "حجم الملف أكبر من الحد المسموح به (2GB)"}), 413
+
+    @app.errorhandler(HTTPException)
+    def _http_error(err: HTTPException):
+        # Keep API responses JSON instead of HTML error pages.
+        if request.path.startswith("/api/"):
+            return jsonify({"error": err.description, "status": err.code}), err.code
+        return err
+
+
+def _clean_text(value, max_length: int, required: bool = False):
+    if value is None:
+        return None if not required else ""
+    text = str(value).strip()
+    # Strip control characters that could break logs / headers.
+    text = "".join(ch for ch in text if ch == "\t" or ch == "\n" or ord(ch) >= 32)
+    return text[:max_length]
+
+
+def _normalize_full_name(value):
+    """Return a cleaned 4+ word Arabic/Latin name, or None when invalid."""
+    cleaned = _clean_text(value, 150) or ""
+    parts = cleaned.split()
+    if len(parts) < 4:
+        return None
+    if not all(NAME_PART_RE.match(part) for part in parts):
+        return None
+    return " ".join(parts)
+
+
+def _normalize_egypt_phone(value):
+    """Normalize an Egyptian mobile number to 01xxxxxxxxx, or None."""
+    digits = re.sub(r"[\s\-()]", "", str(value or ""))
+    match = EG_MOBILE_RE.match(digits)
+    if not match:
+        return None
+    return "0" + match.group(1)
+
+
+def _password_fingerprint(raw_password: str) -> str:
+    # Keyed hash so the fingerprint cannot be used as a cheap dictionary
+    # oracle if the database ever leaks.
+    return hmac.new(
+        current_app.config["DEVICE_ATTESTATION_SECRET"].encode("utf-8"),
+        raw_password.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _expected_device_signature(hwid: str) -> str:
+    return hmac.new(
+        current_app.config["DEVICE_ATTESTATION_SECRET"].encode("utf-8"),
+        hwid.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _device_attested(hwid: str) -> bool:
+    """True only when the HWID is signed by the packaged desktop app.
+
+    A plain browser cannot produce this HMAC because the signing key lives
+    inside the Rust binary, not in the web assets.
+    """
+    presented = (request.headers.get("X-Device-Attestation") or "").strip()
+    if not presented or not hwid:
+        return False
+    return hmac.compare_digest(presented.lower(), _expected_device_signature(hwid).lower())
+
+
+def _validate_new_password(password: str) -> str | None:
+    if len(password) < MIN_PASSWORD_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
+        return (f"كلمة المرور يجب أن تكون بين {MIN_PASSWORD_LENGTH} "
+                f"و{MAX_PASSWORD_LENGTH} حرفاً")
+    return None
+
+
+def _safe_storage_path(folder: str, filename: str | None) -> str | None:
+    """Resolve a stored file name safely inside `folder` (blocks traversal)."""
+    if not filename:
+        return None
+    base = os.path.realpath(folder)
+    candidate = os.path.realpath(os.path.join(base, os.path.basename(filename)))
+    if not candidate.startswith(base + os.sep):
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _as_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _delete_lesson_files(lessons):
+    for lesson in lessons:
+        for folder, filename in (
+            (Config.VIDEOS_FOLDER, lesson.video_filename),
+            (Config.PDFS_FOLDER, lesson.pdf_filename),
+        ):
+            path = _safe_storage_path(folder, filename)
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+
 def _ensure_sqlite_columns():
-    """Safely adds new columns if upgrading an existing SQLite DB."""
+    """Safely adds new columns if upgrading an existing SQLite DB.
+
+    Each ALTER runs in its own guarded transaction so two Gunicorn workers
+    starting at the same time cannot crash startup with "duplicate column".
+    """
     from sqlalchemy import text, inspect
 
-    inspector = inspect(db.engine)
-    user_cols = {c["name"] for c in inspector.get_columns("users")}
-    if "ban_reason" not in user_cols:
-        db.session.execute(text("ALTER TABLE users ADD COLUMN ban_reason TEXT"))
+    try:
+        inspector = inspect(db.engine)
+        user_cols = {c["name"] for c in inspector.get_columns("users")}
+        lesson_cols = {c["name"] for c in inspector.get_columns("lessons")}
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[WARN] Could not inspect database schema: {exc}")
+        return
 
-    lesson_cols = {c["name"] for c in inspector.get_columns("lessons")}
+    statements = []
+    if "ban_reason" not in user_cols:
+        statements.append("ALTER TABLE users ADD COLUMN ban_reason TEXT")
+    if "password_fingerprint" not in user_cols:
+        statements.append("ALTER TABLE users ADD COLUMN password_fingerprint VARCHAR(64)")
     for col in ("video_url", "download_url", "pdf_url"):
         if col not in lesson_cols:
-            db.session.execute(text(f"ALTER TABLE lessons ADD COLUMN {col} VARCHAR(500)"))
-    db.session.commit()
+            statements.append(f"ALTER TABLE lessons ADD COLUMN {col} VARCHAR(500)")
+
+    for statement in statements:
+        try:
+            db.session.execute(text(statement))
+            db.session.commit()
+        except Exception as exc:  # pragma: no cover - race / already exists
+            db.session.rollback()
+            print(f"[WARN] Schema update skipped ({statement}): {exc}")
+
+    # NULL values are allowed to repeat (legacy accounts have no fingerprint),
+    # but two real fingerprints must be unique.
+    try:
+        db.session.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_password_fingerprint "
+            "ON users (password_fingerprint)"
+        ))
+        db.session.commit()
+    except Exception as exc:  # pragma: no cover - defensive
+        db.session.rollback()
+        print(f"[WARN] Could not create password fingerprint index: {exc}")
+
+
+def _bootstrap_admin_password() -> str:
+    """Return the initial admin password, never falling back to a public one.
+
+    In production set ADMIN_DEFAULT_PASSWORD explicitly. If it is missing we
+    generate a strong random password, persist it with restricted permissions,
+    and print the file location so the operator can read it once.
+    """
+    env_password = os.environ.get("ADMIN_DEFAULT_PASSWORD")
+    if env_password:
+        return env_password
+
+    generated = secrets.token_urlsafe(18)
+    try:
+        os.makedirs(SECRETS_DIR, exist_ok=True)
+        path = os.path.join(SECRETS_DIR, "admin_initial_password.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(generated + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        print(
+            "[SECURITY] No ADMIN_DEFAULT_PASSWORD provided. "
+            f"A random initial admin password was written to: {path}. "
+            "Sign in and change it immediately, then delete the file."
+        )
+    except OSError as exc:
+        print(
+            "[SECURITY] No ADMIN_DEFAULT_PASSWORD provided and the password "
+            f"file could not be written ({exc}). Generated password: {generated}"
+        )
+    return generated
 
 
 def seed_initial_data():
@@ -54,8 +282,12 @@ def seed_initial_data():
             email="admin@future-center.edu",
             role="admin",
         )
-        admin.set_password("future2455center$$@##&@@")
+        admin.set_password(_bootstrap_admin_password())
         db.session.add(admin)
+
+    if not Config.SEED_DEMO_DATA:
+        db.session.commit()
+        return
 
     if not User.query.filter_by(role="teacher").first():
         t1 = User(
@@ -103,6 +335,7 @@ def seed_initial_data():
             student_code="FUT-1001",
         )
         s1.set_password("123456")
+        s1.password_fingerprint = _password_fingerprint("123456")
         db.session.add(s1)
 
     db.session.commit()
@@ -111,7 +344,11 @@ def seed_initial_data():
 def _generate_student_code() -> str:
     last_student = User.query.filter_by(role="student").order_by(User.id.desc()).first()
     next_num = 1001 + (last_student.id if last_student else 0)
-    return f"FUT-{next_num}"
+    candidate = f"FUT-{next_num}"
+    while User.query.filter_by(student_code=candidate).first():
+        next_num += 1
+        candidate = f"FUT-{next_num}"
+    return candidate
 
 
 def register_routes(app: Flask):
@@ -121,20 +358,46 @@ def register_routes(app: Flask):
 
     # ==================== AUTHENTICATION ====================
     @app.route("/api/auth/register", methods=["POST"])
+    @rate_limited("register-ip", 10, 3600)
+    @rate_limited("register-id", 5, 3600, register_identity_key)
     def register_student():
         data = request.get_json(silent=True) or {}
-        full_name = (data.get("full_name") or "").strip()
-        username = (data.get("username") or "").strip()
-        phone = (data.get("phone") or "").strip()
-        email = (data.get("email") or "").strip() or None
-        password = data.get("password") or ""
-        hwid = (data.get("hwid") or "").strip()
+        raw_name = data.get("full_name")
+        username = _clean_text(data.get("username"), 80) or ""
+        raw_phone = data.get("phone")
+        email = (_clean_text(data.get("email"), 150) or "").lower() or None
+        password = str(data.get("password") or "")
+        hwid = _clean_text(data.get("hwid"), 128) or ""
 
-        if not full_name or not username or not phone or len(password) < 6:
-            return jsonify({"error": "يرجى إدخال الاسم الكامل واسم المستخدم ورقم الهاتف وكلمة مرور لا تقل عن 6 أحرف"}), 400
+        # Device-trust gate. The message is deliberately vague: a browser (or
+        # any client without the packaged app's signing key) must not learn
+        # why it was rejected.
+        if not hwid or not HWID_RE.match(hwid) or not _device_attested(hwid):
+            return jsonify({"error": DEVICE_GENERIC_ERROR}), 400
 
-        if not hwid:
-            return jsonify({"error": "لم يتم التعرف على بصمة الجهاز"}), 400
+        full_name = _normalize_full_name(raw_name)
+        if not full_name:
+            return jsonify({
+                "error": "يرجى إدخال الاسم الرباعي على الأقل (أربع كلمات، حروف فقط)"
+            }), 400
+
+        if not username or not USERNAME_RE.match(username):
+            return jsonify({
+                "error": "اسم المستخدم يجب أن يكون 3-80 حرفاً (حروف إنجليزية وأرقام و . _ - فقط)"
+            }), 400
+
+        phone = _normalize_egypt_phone(raw_phone)
+        if not phone:
+            return jsonify({"error": "يرجى إدخال رقم هاتف مصري صحيح (مثال: 01012345678)"}), 400
+
+        if not email:
+            return jsonify({"error": "يرجى إدخال البريد الإلكتروني"}), 400
+        if len(email) > 150 or not EMAIL_RE.match(email):
+            return jsonify({"error": "البريد الإلكتروني غير صالح"}), 400
+
+        password_error = _validate_new_password(password)
+        if password_error:
+            return jsonify({"error": password_error}), 400
 
         # 1 Device = 1 Student Account strictly
         existing_device_owner = User.query.filter_by(role="student", hwid=hwid).first()
@@ -143,11 +406,18 @@ def register_routes(app: Flask):
                 "error": "هذا الجهاز مرتبط بحساب طالب آخر بالفعل، لا يمكن إنشاء أكثر من حساب على نفس الجهاز"
             }), 403
 
-        if User.query.filter((User.username == username) | (User.phone == phone)).first():
-            return jsonify({"error": "اسم المستخدم أو رقم الهاتف مسجل مسبقاً"}), 409
+        if User.query.filter(func.lower(User.username) == username.lower()).first():
+            return jsonify({"error": "اسم المستخدم مستخدم بالفعل، اختر اسماً آخر"}), 409
 
-        if email and User.query.filter_by(email=email).first():
+        if User.query.filter(User.phone == phone).first():
+            return jsonify({"error": "رقم الهاتف مسجل مسبقاً"}), 409
+
+        if User.query.filter(func.lower(User.email) == email.lower()).first():
             return jsonify({"error": "البريد الإلكتروني مسجل مسبقاً"}), 409
+
+        fingerprint = _password_fingerprint(password)
+        if User.query.filter(User.password_fingerprint == fingerprint).first():
+            return jsonify({"error": "كلمة المرور مستخدمة بالفعل، اختر كلمة مرور أخرى"}), 409
 
         student = User(
             full_name=full_name,
@@ -158,6 +428,7 @@ def register_routes(app: Flask):
             student_code=_generate_student_code(),
             hwid=hwid,
             hwid_bound_at=datetime.now(timezone.utc),
+            password_fingerprint=fingerprint,
         )
         student.set_password(password)
         db.session.add(student)
@@ -167,20 +438,30 @@ def register_routes(app: Flask):
         return jsonify({"token": token, "user": student.to_dict()}), 201
 
     @app.route("/api/auth/login", methods=["POST"])
+    @rate_limited("login-ip", 40, 300)
+    @rate_limited("login-id", 10, 300, auth_identifier_key)
     def login():
         data = request.get_json(silent=True) or {}
-        identifier = (data.get("identifier") or data.get("username") or "").strip()
-        password = data.get("password") or ""
-        hwid = (data.get("hwid") or "").strip()
+        identifier = _clean_text(data.get("identifier") or data.get("username"), 150) or ""
+        password = str(data.get("password") or "")
+        hwid = _clean_text(data.get("hwid"), 128) or ""
 
         if not identifier or not password:
             return jsonify({"error": "يرجى إدخال اسم المستخدم/الهاتف وكلمة المرور"}), 400
+        if len(password) > 256:
+            return jsonify({"error": "بيانات الدخول غير صحيحة"}), 401
+
+        # A supplied hardware id must be signed by the packaged desktop app.
+        # Admin/teacher logins from the admin app do not send a HWID.
+        if hwid and (not HWID_RE.match(hwid) or not _device_attested(hwid)):
+            return jsonify({"error": DEVICE_GENERIC_ERROR}), 400
 
         user = User.query.filter(
             (User.username == identifier) | (User.phone == identifier) | (User.email == identifier)
         ).first()
 
-        if not user or not user.check_password(password):
+        # Constant-ish time verification even for unknown accounts.
+        if not check_login_credentials(user, password):
             return jsonify({"error": "بيانات الدخول غير صحيحة"}), 401
 
         if not user.is_active:
@@ -188,8 +469,8 @@ def register_routes(app: Flask):
 
         # Strict 1-to-1 HWID Lock for Students
         if user.role == "student":
-            if not hwid:
-                return jsonify({"error": "لم يتم التعرف على بصمة الجهاز"}), 400
+            if not hwid or not HWID_RE.match(hwid) or not _device_attested(hwid):
+                return jsonify({"error": DEVICE_GENERIC_ERROR}), 400
 
             # Ensure this device is not already bound to a DIFFERENT student account
             other_owner = User.query.filter(
@@ -224,13 +505,24 @@ def register_routes(app: Flask):
     @student_required
     def student_change_password():
         data = request.get_json(silent=True) or {}
-        old_pw = data.get("old_password") or ""
-        new_pw = data.get("new_password") or ""
+        old_pw = str(data.get("old_password") or "")
+        new_pw = str(data.get("new_password") or "")
         if not g.current_user.check_password(old_pw):
             return jsonify({"error": "كلمة المرور الحالية غير صحيحة"}), 400
-        if len(new_pw) < 6:
-            return jsonify({"error": "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل"}), 400
+        password_error = _validate_new_password(new_pw)
+        if password_error:
+            return jsonify({"error": password_error}), 400
+        if old_pw == new_pw:
+            return jsonify({"error": "كلمة المرور الجديدة يجب أن تختلف عن الحالية"}), 400
+        fingerprint = _password_fingerprint(new_pw)
+        duplicate = User.query.filter(
+            User.password_fingerprint == fingerprint,
+            User.id != g.current_user.id,
+        ).first()
+        if duplicate:
+            return jsonify({"error": "كلمة المرور مستخدمة بالفعل، اختر كلمة مرور أخرى"}), 409
         g.current_user.set_password(new_pw)
+        g.current_user.password_fingerprint = fingerprint
         db.session.commit()
         return jsonify({"message": "تم تحديث كلمة المرور بنجاح"})
 
@@ -277,11 +569,12 @@ def register_routes(app: Flask):
         return jsonify({"teacher": teacher.to_dict(), "courses": courses_out})
 
     @app.route("/api/student/purchase-requests", methods=["POST"])
+    @rate_limited("purchase-ip", 30, 3600)
     @student_required
     def create_purchase_request():
         data = request.get_json(silent=True) or {}
-        course_id = data.get("course_id")
-        notes = (data.get("notes") or "").strip() or None
+        course_id = _as_int(data.get("course_id"))
+        notes = _clean_text(data.get("notes"), 2000) or None
 
         if not course_id:
             return jsonify({"error": "معرف الكورس مطلوب"}), 400
@@ -338,34 +631,22 @@ def register_routes(app: Flask):
         if not lesson.video_filename:
             return jsonify({"error": "لا يوجد ملف فيديو لهذه المحاضرة"}), 404
 
-        file_path = os.path.join(app.config["VIDEOS_FOLDER"], lesson.video_filename)
-        if not os.path.exists(file_path):
+        file_path = _safe_storage_path(app.config["VIDEOS_FOLDER"], lesson.video_filename)
+        if not file_path:
             return jsonify({"error": "ملف الفيديو غير موجود على السيرفر"}), 404
 
-        file_size = os.path.getsize(file_path)
-        range_header = request.headers.get("Range")
         mime_type = mimetypes.guess_type(file_path)[0] or "video/mp4"
-
-        if not range_header:
-            return send_file(file_path, mimetype=mime_type, as_attachment=False)
-
-        match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-        if not match:
-            return Response(status=416)
-
-        start = int(match.group(1))
-        end = int(match.group(2)) if match.group(2) else file_size - 1
-        end = min(end, file_size - 1)
-        length = end - start + 1
-
-        with open(file_path, "rb") as f:
-            f.seek(start)
-            data = f.read(length)
-
-        resp = Response(data, 206, mimetype=mime_type, direct_passthrough=True)
-        resp.headers.add("Content-Range", f"bytes {start}-{end}/{file_size}")
-        resp.headers.add("Accept-Ranges", "bytes")
-        resp.headers.add("Content-Length", str(length))
+        # Flask/Werkzeug handle HTTP Range requests internally (206 Partial
+        # Content) and stream from disk instead of loading the whole file into
+        # memory, which also prevents memory-exhaustion abuse.
+        resp = send_file(
+            file_path,
+            mimetype=mime_type,
+            as_attachment=False,
+            conditional=True,
+            max_age=0,
+        )
+        resp.headers.setdefault("Accept-Ranges", "bytes")
         return resp
 
     @app.route("/api/student/lessons/<int:lesson_id>/pdf", methods=["GET"])
@@ -381,7 +662,18 @@ def register_routes(app: Flask):
         if not lesson.pdf_filename:
             return jsonify({"error": "لا يوجد ملف PDF مرفق"}), 404
 
-        return send_from_directory(app.config["PDFS_FOLDER"], lesson.pdf_filename, as_attachment=True)
+        file_path = _safe_storage_path(app.config["PDFS_FOLDER"], lesson.pdf_filename)
+        if not file_path:
+            return jsonify({"error": "ملف PDF غير موجود على السيرفر"}), 404
+
+        return send_file(
+            file_path,
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=f"lesson-{lesson.id}.pdf",
+            conditional=True,
+            max_age=0,
+        )
 
     # ==================== ADMIN ENDPOINTS ====================
     @app.route("/api/admin/stats", methods=["GET"])
@@ -411,19 +703,25 @@ def register_routes(app: Flask):
     @admin_required
     def admin_create_teacher():
         data = request.get_json(silent=True) or {}
-        full_name = (data.get("full_name") or "").strip()
-        subject = (data.get("subject") or "").strip()
-        bio = (data.get("bio") or "").strip()
-        avatar_url = (data.get("avatar_url") or "").strip() or None
-        username = (data.get("username") or "").strip() or f"teacher_{uuid.uuid4().hex[:6]}"
-        phone = (data.get("phone") or "").strip() or None
-        password = data.get("password") or "Teacher@123"
+        full_name = _clean_text(data.get("full_name"), 150)
+        subject = _clean_text(data.get("subject"), 120)
+        bio = _clean_text(data.get("bio"), 2000)
+        avatar_url = _clean_text(data.get("avatar_url"), 255) or None
+        username = _clean_text(data.get("username"), 80) or f"teacher_{uuid.uuid4().hex[:6]}"
+        phone = _clean_text(data.get("phone"), 30) or None
+        password = str(data.get("password") or "") or secrets.token_urlsafe(12)
 
         if not full_name or not subject:
             return jsonify({"error": "اسم المدرس والتخصص مطلوبان"}), 400
+        if not USERNAME_RE.match(username):
+            return jsonify({"error": "اسم المستخدم غير صالح"}), 400
+        if avatar_url and not re.match(r"^https?://", avatar_url, re.I):
+            return jsonify({"error": "رابط صورة المدرس غير صالح"}), 400
 
         if User.query.filter_by(username=username).first():
             return jsonify({"error": "اسم المستخدم موجود مسبقاً"}), 409
+        if phone and User.query.filter_by(phone=phone).first():
+            return jsonify({"error": "رقم الهاتف مسجل مسبقاً"}), 409
 
         teacher = User(
             full_name=full_name,
@@ -444,9 +742,16 @@ def register_routes(app: Flask):
     def admin_update_teacher(teacher_id: int):
         teacher = User.query.filter_by(id=teacher_id, role="teacher").first_or_404()
         data = request.get_json(silent=True) or {}
-        for field in ("full_name", "subject", "bio", "avatar_url", "phone"):
+        text_fields = {
+            "full_name": 150,
+            "subject": 120,
+            "bio": 2000,
+            "avatar_url": 255,
+            "phone": 30,
+        }
+        for field, max_len in text_fields.items():
             if field in data:
-                setattr(teacher, field, data[field])
+                setattr(teacher, field, _clean_text(data[field], max_len))
         if "is_active" in data:
             teacher.is_active = bool(data["is_active"])
         db.session.commit()
@@ -456,6 +761,10 @@ def register_routes(app: Flask):
     @admin_required
     def admin_delete_teacher(teacher_id: int):
         teacher = User.query.filter_by(id=teacher_id, role="teacher").first_or_404()
+        # Remove uploaded files belonging to the teacher's courses before the
+        # ORM cascade deletes the rows, otherwise files leak on disk forever.
+        for course in list(teacher.courses):
+            _delete_lesson_files(list(course.lessons))
         db.session.delete(teacher)
         db.session.commit()
         return jsonify({"message": "تم حذف المدرس وجميع كورساته بنجاح"})
@@ -476,10 +785,12 @@ def register_routes(app: Flask):
     @admin_required
     def admin_create_course():
         data = request.get_json(silent=True) or {}
-        teacher_id = data.get("teacher_id")
-        title = (data.get("title") or "").strip()
-        description = (data.get("description") or "").strip()
-        price = float(data.get("price") or 0.0)
+        teacher_id = _as_int(data.get("teacher_id"))
+        title = _clean_text(data.get("title"), 200)
+        description = _clean_text(data.get("description"), 5000)
+        price = _as_float(data.get("price"), 0.0)
+        if price is None or price < 0:
+            price = 0.0
 
         teacher = User.query.filter_by(id=teacher_id, role="teacher").first()
         if not teacher or not title:
@@ -499,6 +810,7 @@ def register_routes(app: Flask):
     @admin_required
     def admin_delete_course(course_id: int):
         course = Course.query.get_or_404(course_id)
+        _delete_lesson_files(list(course.lessons))
         db.session.delete(course)
         db.session.commit()
         return jsonify({"message": "تم حذف الكورس بنجاح"})
@@ -544,32 +856,51 @@ def register_routes(app: Flask):
     def admin_add_lesson(course_id: int):
         course = Course.query.get_or_404(course_id)
         json_data = request.get_json(silent=True) or {}
-        title = (request.form.get("title") or json_data.get("title") or "").strip()
-        description = (request.form.get("description") or json_data.get("description") or "").strip()
+        title = _clean_text(request.form.get("title") or json_data.get("title"), 200)
+        description = _clean_text(request.form.get("description") or json_data.get("description"), 5000)
         order_raw = request.form.get("order_index") or json_data.get("order_index") or (len(course.lessons) + 1)
-        order_index = int(order_raw)
+        order_index = _as_int(order_raw, len(course.lessons) + 1)
+        if order_index is None or order_index < 1:
+            order_index = len(course.lessons) + 1
         is_encrypted_upload = str(
             request.form.get("is_encrypted_upload") or json_data.get("is_encrypted_upload") or "false"
         ).lower() == "true"
 
-        video_url = (request.form.get("video_url") or json_data.get("video_url") or "").strip() or None
-        download_url = (request.form.get("download_url") or json_data.get("download_url") or "").strip() or None
-        pdf_url = (request.form.get("pdf_url") or json_data.get("pdf_url") or "").strip() or None
+        video_url = _clean_text(request.form.get("video_url") or json_data.get("video_url"), 500) or None
+        download_url = _clean_text(request.form.get("download_url") or json_data.get("download_url"), 500) or None
+        pdf_url = _clean_text(request.form.get("pdf_url") or json_data.get("pdf_url"), 500) or None
 
         if not title:
             return jsonify({"error": "عنوان المحاضرة مطلوب"}), 400
+
+        # Only allow explicit http(s) URLs; blocks javascript:/data: URLs that
+        # would otherwise be rendered into the student UI.
+        for label, url in (("رابط المشاهدة", video_url),
+                           ("رابط التحميل", download_url),
+                           ("رابط PDF", pdf_url)):
+            if url and not re.match(r"^https?://", url, re.I):
+                return jsonify({"error": f"{label} يجب أن يبدأ بـ http:// أو https://"}), 400
 
         video_filename = None
         pdf_filename = None
 
         video_file = request.files.get("video")
         if video_file and video_file.filename:
-            ext = os.path.splitext(secure_filename(video_file.filename))[1] or ".mp4"
+            ext = os.path.splitext(secure_filename(video_file.filename))[1].lower() or ".mp4"
+            if ext not in Config.ALLOWED_VIDEO_EXTENSIONS:
+                return jsonify({
+                    "error": "امتداد ملف الفيديو غير مدعوم. المسموح: "
+                             + ", ".join(sorted(Config.ALLOWED_VIDEO_EXTENSIONS))
+                }), 400
             video_filename = f"lesson_{course.id}_{uuid.uuid4().hex[:10]}{ext}"
             video_file.save(os.path.join(app.config["VIDEOS_FOLDER"], video_filename))
 
         pdf_file = request.files.get("pdf")
         if pdf_file and pdf_file.filename:
+            head = pdf_file.stream.read(5)
+            pdf_file.stream.seek(0)
+            if head != b"%PDF-":
+                return jsonify({"error": "الملف المرفوع ليس ملف PDF صالحاً"}), 400
             pdf_filename = f"doc_{course.id}_{uuid.uuid4().hex[:10]}.pdf"
             pdf_file.save(os.path.join(app.config["PDFS_FOLDER"], pdf_filename))
 
@@ -593,14 +924,7 @@ def register_routes(app: Flask):
     @admin_required
     def admin_delete_lesson(lesson_id: int):
         lesson = Lesson.query.get_or_404(lesson_id)
-        for folder, fname in (
-            (app.config["VIDEOS_FOLDER"], lesson.video_filename),
-            (app.config["PDFS_FOLDER"], lesson.pdf_filename),
-        ):
-            if fname:
-                path = os.path.join(folder, fname)
-                if os.path.exists(path):
-                    os.remove(path)
+        _delete_lesson_files([lesson])
         db.session.delete(lesson)
         db.session.commit()
         return jsonify({"message": "تم حذف المحاضرة بنجاح"})
@@ -646,7 +970,7 @@ def register_routes(app: Flask):
     def admin_reject_purchase_request(req_id: int):
         req = PurchaseRequest.query.get_or_404(req_id)
         data = request.get_json(silent=True) or {}
-        reason = (data.get("reason") or "").strip() or "لم يتم تأكيد الدفع"
+        reason = _clean_text(data.get("reason"), 500) or "لم يتم تأكيد الدفع"
 
         req.status = "rejected"
         req.rejection_reason = reason
@@ -659,7 +983,7 @@ def register_routes(app: Flask):
     @app.route("/api/admin/students", methods=["GET"])
     @admin_required
     def admin_list_students():
-        q = (request.args.get("q") or "").strip()
+        q = _clean_text(request.args.get("q"), 100) or ""
         query = User.query.filter_by(role="student")
         if q:
             like = f"%{q}%"
@@ -669,7 +993,7 @@ def register_routes(app: Flask):
                 | (User.student_code.ilike(like))
                 | (User.username.ilike(like))
             )
-        students = query.order_by(User.id.desc()).all()
+        students = query.order_by(User.id.desc()).limit(500).all()
         out = []
         for s in students:
             d = s.to_dict(include_sensitive=True)
@@ -706,11 +1030,21 @@ def register_routes(app: Flask):
     def admin_reset_student_password(student_id: int):
         student = User.query.filter_by(id=student_id, role="student").first_or_404()
         data = request.get_json(silent=True) or {}
-        new_password = data.get("new_password") or ""
-        if len(new_password) < 6:
-            return jsonify({"error": "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل"}), 400
+        new_password = str(data.get("new_password") or "")
+        password_error = _validate_new_password(new_password)
+        if password_error:
+            return jsonify({"error": password_error}), 400
+
+        fingerprint = _password_fingerprint(new_password)
+        duplicate = User.query.filter(
+            User.password_fingerprint == fingerprint,
+            User.id != student.id,
+        ).first()
+        if duplicate:
+            return jsonify({"error": "كلمة المرور مستخدمة بالفعل لطالب آخر"}), 409
 
         student.set_password(new_password)
+        student.password_fingerprint = fingerprint
         db.session.commit()
         return jsonify({"message": "تم تعيين كلمة المرور الجديدة بنجاح"})
 
@@ -730,7 +1064,7 @@ def register_routes(app: Flask):
     def admin_ban_student(student_id: int):
         student = User.query.filter_by(id=student_id, role="student").first_or_404()
         data = request.get_json(silent=True) or {}
-        reason = (data.get("reason") or "").strip() or "مخالفة سياسات المنصة"
+        reason = _clean_text(data.get("reason"), 500) or "مخالفة سياسات المنصة"
         student.is_active = False
         student.ban_reason = reason
         db.session.commit()
@@ -749,4 +1083,5 @@ def register_routes(app: Flask):
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    debug = os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true", "yes")
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=debug)
