@@ -17,7 +17,7 @@ def create_app():
     app.config.from_object(Config)
     Config.init_dirs()
 
-    CORS(app, resources={r"/*": {"origins": "*"}})
+    CORS(app, resources={r"/api/*": {"origins": "*"}})
     db.init_app(app)
 
     with app.app_context():
